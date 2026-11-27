@@ -77,7 +77,7 @@ def init_db():
             medical_allowance REAL DEFAULT 0,
             other_allowance REAL DEFAULT 0,
             nssf REAL DEFAULT 0,
-            nhif REAL DEFAULT 0,
+            shif REAL DEFAULT 0,
             paye REAL DEFAULT 0,
             loan_deduction REAL DEFAULT 0,
             other_deduction REAL DEFAULT 0,
