@@ -5,6 +5,7 @@ __pycache__/
 
 # Streamlit
 .cache/
+.streamlit/secrets.toml
 
 # Local database
 hospital_hr.db

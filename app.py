@@ -1,7 +1,10 @@
 import streamlit as st
 import pandas as pd
 import sqlite3
-from datetime import datetime, date
+import re
+import os
+import hmac
+from datetime import datetime, date, timedelta
 import io
 
 st.set_page_config(page_title="Mother Amadea HR System", page_icon="🏥", layout="wide")
@@ -22,13 +25,131 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==================== DATABASE ====================
+class PostgresCursor:
+    dialect = "postgresql"
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @staticmethod
+    def _adapt_query(query):
+        ignore_insert = re.match(r"\s*INSERT\s+OR\s+IGNORE\s+INTO\b", query, flags=re.IGNORECASE)
+        query = re.sub(
+            r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b",
+            "BIGSERIAL PRIMARY KEY",
+            query,
+            flags=re.IGNORECASE,
+        )
+        if ignore_insert:
+            query = re.sub(
+                r"\bINSERT\s+OR\s+IGNORE\s+INTO\b",
+                "INSERT INTO",
+                query,
+                count=1,
+                flags=re.IGNORECASE,
+            ).rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        return query.replace("?", "%s")
+
+    def execute(self, query, parameters=()):
+        return self._cursor.execute(self._adapt_query(query), parameters)
+
+    def executemany(self, query, parameters):
+        return self._cursor.executemany(self._adapt_query(query), parameters)
+
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+        return self
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def close(self):
+        self._cursor.close()
+
+
+class PostgresConnection:
+    def __init__(self, dsn):
+        import psycopg
+
+        self._connection = psycopg.connect(dsn)
+
+    def cursor(self):
+        return PostgresCursor(self._connection.cursor())
+
+    def execute(self, query, parameters=()):
+        return self.cursor().execute(query, parameters)
+
+    def executemany(self, query, parameters):
+        return self.cursor().executemany(query, parameters)
+
+    def commit(self):
+        self._connection.commit()
+
+    def rollback(self):
+        self._connection.rollback()
+
+    def close(self):
+        self._connection.close()
+
+
 def get_conn():
+    if "SUPABASE_DB_URL" in st.secrets:
+        return PostgresConnection(st.secrets["SUPABASE_DB_URL"])
+    if st.secrets.get("APP_ENV") == "production":
+        raise RuntimeError("Production mode requires SUPABASE_DB_URL in Streamlit secrets.")
     return sqlite3.connect("hospital_hr.db", check_same_thread=False)
 
 
+def database_error_types():
+    try:
+        import psycopg
+    except ImportError:
+        return (sqlite3.Error,)
+    return (sqlite3.Error, psycopg.Error)
+
+
+def database_integrity_error_types():
+    try:
+        import psycopg
+    except ImportError:
+        return (sqlite3.IntegrityError,)
+    return (sqlite3.IntegrityError, psycopg.IntegrityError)
+
+
 def column_exists(cursor, table, column_name):
+    if getattr(cursor, "dialect", "") == "postgresql":
+        cursor.execute(
+            """SELECT 1 FROM information_schema.columns
+               WHERE table_schema=current_schema() AND table_name=? AND column_name=?""",
+            (table, column_name),
+        )
+        return cursor.fetchone() is not None
     cursor.execute(f"PRAGMA table_info({table})")
     return column_name in [row[1] for row in cursor.fetchall()]
+
+
+def read_sql(query, connection, parameters=()):
+    cursor = connection.execute(query, parameters)
+    try:
+        columns = [description[0] for description in cursor.description]
+        result = pd.DataFrame.from_records(cursor.fetchall(), columns=columns)
+        connection.commit()
+        return result
+    finally:
+        cursor.close()
 
 
 def add_column_if_missing(cursor, table, column_name, column_definition, copy_from=None):
@@ -108,6 +229,19 @@ def init_db():
             clock_out TEXT DEFAULT '',
             status TEXT DEFAULT 'Present',
             notes TEXT DEFAULT '',
+            FOREIGN KEY (emp_id) REFERENCES employees(emp_id)
+        );
+        CREATE TABLE IF NOT EXISTS disciplinary_referrals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            emp_id TEXT NOT NULL,
+            week_start TEXT NOT NULL,
+            week_end TEXT NOT NULL,
+            late_count INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Pending',
+            created_at TEXT NOT NULL,
+            reviewed_by TEXT DEFAULT '',
+            panel_notes TEXT DEFAULT '',
+            UNIQUE (emp_id, week_start),
             FOREIGN KEY (emp_id) REFERENCES employees(emp_id)
         );
         CREATE TABLE IF NOT EXISTS kpi (
@@ -200,42 +334,61 @@ def init_db():
     conn.commit()
     conn.close()
 
-init_db()
-
 # ==================== LOGIN ====================
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
-if "current_user" not in st.session_state:
-    st.session_state.current_user = "HR Admin"
+app_environment = str(
+    st.secrets.get("APP_ENV", os.environ.get("APP_ENV", "development"))
+).lower()
+if app_environment == "production":
+    if "auth" not in st.secrets or not st.secrets.get("allowed_users"):
+        st.error("Production authentication is not configured in Streamlit secrets.")
+        st.stop()
+    if "SUPABASE_DB_URL" not in st.secrets:
+        st.error("Production mode requires SUPABASE_DB_URL in Streamlit secrets; SQLite is disabled.")
+        st.stop()
 
-USERS = {
-    "admin": {"password": "amadea2026", "role": "Admin", "name": "HR Admin"},
-    "hr": {"password": "hr2026", "role": "HR Manager", "name": "HR Manager"},
-    "viewer": {"password": "view2026", "role": "Viewer", "name": "Viewer"},
-}
+    if not st.user.is_logged_in:
+        st.title("🏥 Mother Amadea Mission Hospital")
+        st.subheader("Human Resource Management System")
+        col1, col2, col3 = st.columns([1, 2, 1])
+        with col2:
+            try:
+                st.image("amadea_logo.png", width=220)
+            except:
+                st.markdown("### 🏥 Mother Amadea")
+            st.button("🔐 Sign in with Google", on_click=st.login, type="primary", use_container_width=True)
+        st.stop()
 
-if not st.session_state.logged_in:
-    st.title("🏥 Mother Amadea Mission Hospital")
-    st.subheader("Human Resource Management System")
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col2:
-        try:
-            st.image("amadea_logo.png", width=220)
-        except:
-            st.markdown("### 🏥 Mother Amadea")
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        if st.button("🔐 Login", type="primary", use_container_width=True):
-            if username in USERS and USERS[username]["password"] == password:
-                st.session_state.logged_in = True
-                st.session_state.current_user = USERS[username]["name"]
-                st.session_state.role = USERS[username]["role"]
-                st.success("✅ Login Successful!")
+    user_email = str(st.user.get("email", "")).strip().lower()
+    allowed_users = {
+        email.strip().lower(): role
+        for email, role in st.secrets["allowed_users"].items()
+    }
+    user_role = allowed_users.get(user_email)
+    if user_role not in {"Admin", "HR Manager"}:
+        st.error("This Google account is not authorized to access the HR system.")
+        st.button("Sign out", on_click=st.logout)
+        st.stop()
+    st.session_state.current_user = st.user.get("name") or user_email
+    st.session_state.role = user_role
+else:
+    local_password = os.environ.get("HR_LOCAL_PASSWORD") or st.secrets.get("HR_LOCAL_PASSWORD")
+    if not local_password:
+        st.error("For a local preview, set the HR_LOCAL_PASSWORD environment variable. Production requires cloud secrets.")
+        st.stop()
+    if not st.session_state.get("local_authenticated", False):
+        st.title("🏥 Mother Amadea Mission Hospital")
+        st.subheader("Local development preview")
+        password_input = st.text_input("Local preview password", type="password")
+        if st.button("Sign in", type="primary"):
+            if hmac.compare_digest(password_input, local_password):
+                st.session_state.local_authenticated = True
                 st.rerun()
-            else:
-                st.error("❌ Invalid username or password")
-        st.caption("Default: admin / amadea2026")
-    st.stop()
+            st.error("Incorrect local preview password.")
+        st.stop()
+    st.session_state.current_user = "Local HR Admin"
+    st.session_state.role = "Admin"
+
+init_db()
 
 # ==================== SIDEBAR ====================
 with st.sidebar:
@@ -254,6 +407,7 @@ with st.sidebar:
         "💰 Payroll",
         "🌴 Leave Management",
         "⏰ Attendance",
+        "⚖️ Disciplinary Panel",
         "📈 KPI Dashboard",
         "🎓 Training",
         "📢 Recruitment",
@@ -262,21 +416,81 @@ with st.sidebar:
     ])
     st.markdown("---")
     if st.button("🚪 Logout", use_container_width=True):
-        st.session_state.logged_in = False
-        st.rerun()
+        db_connection = st.session_state.pop("db_connection", None)
+        if db_connection is not None:
+            db_connection.close()
+        if app_environment == "production":
+            st.logout()
+        else:
+            st.session_state.local_authenticated = False
+            st.rerun()
 
-conn = get_conn()
+if "db_connection" not in st.session_state:
+    st.session_state.db_connection = get_conn()
+conn = st.session_state.db_connection
 
 # ==================== HELPERS ====================
 def get_employees():
-    return pd.read_sql("SELECT * FROM employees ORDER BY department, name", conn)
+    return read_sql("SELECT * FROM employees ORDER BY department, name", conn)
 
 def get_departments():
-    return pd.read_sql("SELECT * FROM departments ORDER BY dept_name", conn)
+    return read_sql("SELECT * FROM departments ORDER BY dept_name", conn)
 
 def get_dept_names():
     df = get_departments()
     return df["dept_name"].tolist() if not df.empty else []
+
+def sync_late_attendance_referrals():
+    late_rows = conn.execute(
+        "SELECT emp_id, att_date FROM attendance WHERE status='Late' AND att_date != ''"
+    ).fetchall()
+    late_days_by_week = {}
+    invalid_date_count = 0
+    for emp_id, att_date in late_rows:
+        try:
+            attendance_day = date.fromisoformat(str(att_date))
+        except (TypeError, ValueError):
+            invalid_date_count += 1
+            continue
+        week_start = attendance_day - timedelta(days=attendance_day.weekday())
+        key = (emp_id, week_start)
+        late_days_by_week.setdefault(key, set()).add(attendance_day)
+
+    referrals_created = 0
+    for (emp_id, week_start), late_days in late_days_by_week.items():
+        late_count = len(late_days)
+        if late_count < 3:
+            continue
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO disciplinary_referrals
+               (emp_id, week_start, week_end, late_count, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (
+                emp_id,
+                week_start.isoformat(),
+                (week_start + timedelta(days=6)).isoformat(),
+                late_count,
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        if cursor.rowcount == 1:
+            referrals_created += 1
+        conn.execute(
+            """UPDATE disciplinary_referrals SET late_count=?
+               WHERE emp_id=? AND week_start=? AND late_count != ?""",
+            (late_count, emp_id, week_start.isoformat(), late_count),
+        )
+
+    conn.commit()
+    return referrals_created, invalid_date_count
+
+def parse_attendance_timestamp(value):
+    timestamp = pd.to_datetime(str(value).strip(), errors="coerce", format="mixed")
+    if pd.isna(timestamp):
+        return None
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_localize(None)
+    return timestamp.to_pydatetime()
 
 def employee_selector(label="Select Employee", key=None):
     emp_df = get_employees()
@@ -368,11 +582,11 @@ if menu == "📊 Dashboard":
     total_staff = len(emp_df)
     active_staff = len(emp_df[emp_df["status"] == "Active"]) if not emp_df.empty else 0
     dept_count = len(get_departments())
-    pay_df = pd.read_sql(f"SELECT * FROM payroll WHERE month='{datetime.now().strftime('%B %Y')}'", conn)
+    pay_df = read_sql("SELECT * FROM payroll WHERE month=?", conn, (datetime.now().strftime("%B %Y"),))
     net_payroll = pay_df["net"].sum() if not pay_df.empty else 0
-    leave_df = pd.read_sql("SELECT * FROM leaves WHERE status='Pending'", conn)
+    leave_df = read_sql("SELECT * FROM leaves WHERE status='Pending'", conn)
     pending_leaves = len(leave_df)
-    kpi_df = pd.read_sql("SELECT AVG(overall_score) as avg FROM kpi", conn)
+    kpi_df = read_sql("SELECT AVG(overall_score) as avg FROM kpi", conn)
     avg_kpi = kpi_df["avg"].iloc[0] if not kpi_df.empty and kpi_df["avg"].iloc[0] else 0
 
     c1, c2, c3, c4, c5 = st.columns(5)
@@ -390,7 +604,7 @@ if menu == "📊 Dashboard":
             st.warning(f"🌴 {pending_leaves} Leave Request(s) awaiting approval")
         else:
             st.success("✅ No pending leave requests")
-        ann_df = pd.read_sql("SELECT * FROM announcements ORDER BY id DESC LIMIT 3", conn)
+        ann_df = read_sql("SELECT * FROM announcements ORDER BY id DESC LIMIT 3", conn)
         if not ann_df.empty:
             st.markdown("**📣 Latest Announcements**")
             for _, a in ann_df.iterrows():
@@ -460,7 +674,7 @@ elif menu == "👥 Staff Directory":
                     st.write(f"👤 {emp.get('emergency_contact','N/A')}")
                     st.write(f"📞 {emp.get('emergency_phone','N/A')}")
 
-                att = pd.read_sql(f"SELECT * FROM attendance WHERE emp_id='{selected_id}' ORDER BY att_date DESC LIMIT 10", conn)
+                att = read_sql("SELECT * FROM attendance WHERE emp_id=? ORDER BY att_date DESC LIMIT 10", conn, (selected_id,))
                 if not att.empty:
                     st.markdown("**Recent Attendance**")
                     st.dataframe(att[["att_date","clock_in","clock_out","status"]], use_container_width=True, hide_index=True)
@@ -503,7 +717,8 @@ elif menu == "👥 Staff Directory":
                         conn.commit()
                         st.success(f"✅ {name} added successfully!")
                         st.rerun()
-                    except sqlite3.IntegrityError:
+                    except (sqlite3.IntegrityError, psycopg.IntegrityError):
+                        conn.rollback()
                         st.error(f"❌ Employee ID {emp_id} already exists!")
 
     with tab3:
@@ -595,7 +810,8 @@ elif menu == "🏢 Departments":
                         conn.commit()
                         st.success(f"✅ {dept_name} added!")
                         st.rerun()
-                    except sqlite3.IntegrityError:
+                    except (sqlite3.IntegrityError, psycopg.IntegrityError):
+                        conn.rollback()
                         st.error("Department already exists!")
 
     with tab3:
@@ -633,7 +849,7 @@ elif menu == "💰 Payroll":
     tab1, tab2, tab3, tab4 = st.tabs(["📋 Payroll Records", "➕ Add/Edit Payroll", "📄 Generate Payslip", "📊 Summary"])
 
     with tab1:
-        pay_df = pd.read_sql("SELECT p.*, e.name, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id ORDER BY p.month DESC", conn)
+        pay_df = read_sql("SELECT p.*, e.name, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id ORDER BY p.month DESC", conn)
         if pay_df.empty:
             st.info("No payroll records yet. Use 'Add/Edit Payroll' tab to add records.")
         else:
@@ -655,7 +871,7 @@ elif menu == "💰 Payroll":
         emp_id_sel, emp_row = employee_selector("Select Employee")
         if emp_row is not None:
             sel_month = st.text_input("Month", datetime.now().strftime("%B %Y"))
-            existing = pd.read_sql(f"SELECT * FROM payroll WHERE emp_id='{emp_id_sel}' AND month='{sel_month}'", conn)
+            existing = read_sql("SELECT * FROM payroll WHERE emp_id=? AND month=?", conn, (emp_id_sel, sel_month))
             ex = existing.iloc[0] if not existing.empty else None
             st.markdown("**Earnings**")
             c1, c2, c3 = st.columns(3)
@@ -701,7 +917,7 @@ elif menu == "💰 Payroll":
         st.subheader("📄 Generate Payslip")
         emp_id_sel, emp_row = employee_selector("Select Employee", key="payslip_select_employee")
         if emp_row is not None:
-            pay_df2 = pd.read_sql(f"SELECT * FROM payroll WHERE emp_id='{emp_id_sel}' ORDER BY id DESC", conn)
+            pay_df2 = read_sql("SELECT * FROM payroll WHERE emp_id=? ORDER BY id DESC", conn, (emp_id_sel,))
             if pay_df2.empty:
                 st.warning("No payroll records for this employee. Please add payroll first.")
             else:
@@ -714,7 +930,7 @@ elif menu == "💰 Payroll":
 
     with tab4:
         st.subheader("📊 Payroll Summary by Department")
-        pay_all = pd.read_sql("SELECT p.*, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id", conn)
+        pay_all = read_sql("SELECT p.*, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id", conn)
         if not pay_all.empty:
             summary = pay_all.groupby("department").agg(
                 Staff=("emp_id","count"), Gross=("gross","sum"),
@@ -729,7 +945,7 @@ elif menu == "🌴 Leave Management":
     tab1, tab2, tab3, tab4 = st.tabs(["📋 All Leaves", "➕ Request Leave", "✅ Approve/Reject", "📄 Leave Letter"])
 
     with tab1:
-        leave_df = pd.read_sql("SELECT l.*, e.name, e.department FROM leaves l JOIN employees e ON l.emp_id=e.emp_id ORDER BY l.id DESC", conn)
+        leave_df = read_sql("SELECT l.*, e.name, e.department FROM leaves l JOIN employees e ON l.emp_id=e.emp_id ORDER BY l.id DESC", conn)
         if leave_df.empty:
             st.info("No leave records yet.")
         else:
@@ -776,7 +992,7 @@ elif menu == "🌴 Leave Management":
 
     with tab3:
         st.subheader("✅ Approve or Reject Leave Requests")
-        pending = pd.read_sql("SELECT l.*, e.name FROM leaves l JOIN employees e ON l.emp_id=e.emp_id WHERE l.status='Pending'", conn)
+        pending = read_sql("SELECT l.*, e.name FROM leaves l JOIN employees e ON l.emp_id=e.emp_id WHERE l.status='Pending'", conn)
         if pending.empty:
             st.success("✅ No pending leave requests!")
         else:
@@ -804,7 +1020,7 @@ elif menu == "🌴 Leave Management":
         st.subheader("📄 Generate Leave Letter")
         emp_id_sel, emp_row = employee_selector("Select Employee", key="leave_letter_select_employee")
         if emp_row is not None:
-            leave_records = pd.read_sql(f"SELECT * FROM leaves WHERE emp_id='{emp_id_sel}' AND status='Approved' ORDER BY id DESC", conn)
+            leave_records = read_sql("SELECT * FROM leaves WHERE emp_id=? AND status='Approved' ORDER BY id DESC", conn, (emp_id_sel,))
             if leave_records.empty:
                 st.warning("No approved leaves found for this employee.")
             else:
@@ -818,11 +1034,17 @@ elif menu == "🌴 Leave Management":
 
 # ====================== ATTENDANCE ======================
 elif menu == "⏰ Attendance":
+    new_referrals, invalid_late_dates = sync_late_attendance_referrals()
     st.title("⏰ Attendance Tracking")
-    tab1, tab2, tab3 = st.tabs(["📋 View Attendance", "➕ Mark Attendance", "📊 Summary"])
+    st.caption("Three distinct days marked Late in a Monday–Sunday week create a pending disciplinary-panel referral.")
+    if new_referrals:
+        st.info(f"{new_referrals} new disciplinary referral(s) were added to the panel.")
+    if invalid_late_dates:
+        st.warning(f"{invalid_late_dates} Late attendance record(s) had an invalid date and were not counted.")
+    tab1, tab2, tab3, tab4 = st.tabs(["📋 View Attendance", "➕ Mark Attendance", "📥 Import CSV", "📊 Summary"])
 
     with tab1:
-        att_df = pd.read_sql("SELECT a.*, e.name, e.department FROM attendance a JOIN employees e ON a.emp_id=e.emp_id ORDER BY a.att_date DESC", conn)
+        att_df = read_sql("SELECT a.*, e.name, e.department FROM attendance a JOIN employees e ON a.emp_id=e.emp_id ORDER BY a.att_date DESC", conn)
         if att_df.empty:
             st.info("No attendance records yet.")
         else:
@@ -860,7 +1082,7 @@ elif menu == "⏰ Attendance":
                 clock_out = st.text_input("Clock Out Time", "05:00 PM")
                 notes = st.text_input("Notes (optional)")
             if st.form_submit_button("✅ Mark Attendance", type="primary"):
-                existing_att = pd.read_sql(f"SELECT id FROM attendance WHERE emp_id='{emp_id_att}' AND att_date='{att_date_val}'", conn)
+                existing_att = read_sql("SELECT id FROM attendance WHERE emp_id=? AND att_date=?", conn, (emp_id_att, str(att_date_val)))
                 if not existing_att.empty:
                     conn.execute("UPDATE attendance SET clock_in=?,clock_out=?,status=?,notes=? WHERE emp_id=? AND att_date=?",
                         (clock_in, clock_out, att_status, notes, emp_id_att, str(att_date_val)))
@@ -873,13 +1095,216 @@ elif menu == "⏰ Attendance":
                 st.rerun()
 
     with tab3:
+        st.subheader("📥 Import Biometric Attendance CSV")
+        st.write("Upload one punch per row. Map the employee ID, timestamp, and punch direction columns from your device export.")
+        st.download_button(
+            "📄 Download CSV Header Template",
+            "employee_id,timestamp,punch_type\n",
+            "biometric_attendance_template.csv",
+            "text/csv",
+        )
+        uploaded_file = st.file_uploader("Upload attendance CSV", type=["csv"], key="biometric_attendance_csv")
+        if uploaded_file is not None:
+            try:
+                csv_df = pd.read_csv(io.BytesIO(uploaded_file.getvalue()), dtype=str, keep_default_na=False)
+            except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as exc:
+                st.error(f"Could not read this CSV file: {exc}")
+                csv_df = pd.DataFrame()
+
+            if not csv_df.empty:
+                columns = csv_df.columns.tolist()
+                st.caption(f"{len(csv_df)} rows found. Check the preview and map the columns below.")
+                st.dataframe(csv_df.head(5), use_container_width=True, hide_index=True)
+                mapping_col1, mapping_col2, mapping_col3 = st.columns(3)
+                with mapping_col1:
+                    employee_col = st.selectbox("Employee ID column", columns)
+                with mapping_col2:
+                    timestamp_col = st.selectbox("Timestamp column", columns, index=min(1, len(columns) - 1))
+                with mapping_col3:
+                    direction_col = st.selectbox("Punch direction column", columns, index=min(2, len(columns) - 1))
+                direction_values = sorted({
+                    value.strip()
+                    for value in csv_df[direction_col].astype(str).unique()
+                    if value.strip()
+                })
+                if len(direction_values) >= 2:
+                    mapping_col1, mapping_col2 = st.columns(2)
+                    with mapping_col1:
+                        clock_in_value = st.selectbox("Value meaning clock-in", direction_values)
+                    with mapping_col2:
+                        clock_out_options = [value for value in direction_values if value != clock_in_value]
+                        clock_out_value = st.selectbox("Value meaning clock-out", clock_out_options)
+                    import_submitted = st.button("Import Attendance", type="primary")
+                else:
+                    st.warning("The CSV must contain at least two punch-direction values, such as IN and OUT.")
+                    import_submitted = False
+
+                if import_submitted:
+                    if len({employee_col, timestamp_col, direction_col}) != 3:
+                        st.error("Choose a different CSV column for employee ID, timestamp, and punch direction.")
+                    else:
+                        valid_employee_ids = set(get_employees()["emp_id"].astype(str))
+                        parsed_events = []
+                        invalid_employee_rows = 0
+                        invalid_timestamp_rows = 0
+                        invalid_direction_rows = 0
+                        direction_map = {
+                            clock_in_value: "in",
+                            clock_out_value: "out",
+                        }
+
+                        for row in csv_df.to_dict("records"):
+                            emp_id = str(row[employee_col]).strip()
+                            timestamp = parse_attendance_timestamp(row[timestamp_col])
+                            direction = direction_map.get(str(row[direction_col]).strip())
+                            if emp_id not in valid_employee_ids:
+                                invalid_employee_rows += 1
+                            if timestamp is None:
+                                invalid_timestamp_rows += 1
+                            if direction is None:
+                                invalid_direction_rows += 1
+                            if (
+                                emp_id in valid_employee_ids
+                                and timestamp is not None
+                                and direction is not None
+                            ):
+                                parsed_events.append((emp_id, timestamp, direction))
+
+                        if invalid_employee_rows or invalid_timestamp_rows or invalid_direction_rows:
+                            st.error(
+                                "Import cancelled: "
+                                f"{invalid_employee_rows} row(s) have unknown or blank employee IDs, "
+                                f"{invalid_timestamp_rows} row(s) have invalid timestamps, and "
+                                f"{invalid_direction_rows} row(s) have unmapped punch directions. "
+                                "Correct the CSV or column mappings and try again."
+                            )
+                        elif not parsed_events:
+                            st.error("No valid attendance punches were found in this CSV.")
+                        else:
+                            grouped_punches = {}
+                            for emp_id, timestamp, direction in parsed_events:
+                                key = (emp_id, timestamp.strftime("%Y-%m-%d"))
+                                grouped_punches.setdefault(key, {"in": [], "out": []})[direction].append(timestamp)
+
+                            try:
+                                for (emp_id, att_date), punches in grouped_punches.items():
+                                    clock_in = min(punches["in"]).strftime("%I:%M %p") if punches["in"] else ""
+                                    clock_out = max(punches["out"]).strftime("%I:%M %p") if punches["out"] else ""
+                                    existing = conn.execute(
+                                        "SELECT id, clock_in, clock_out, status, notes FROM attendance WHERE emp_id=? AND att_date=?",
+                                        (emp_id, att_date),
+                                    ).fetchone()
+                                    if existing:
+                                        existing_clock_in = parse_attendance_timestamp(f"{att_date} {existing[1]}") if existing[1] else None
+                                        existing_clock_out = parse_attendance_timestamp(f"{att_date} {existing[2]}") if existing[2] else None
+                                        clock_in_times = punches["in"] + ([existing_clock_in] if existing_clock_in else [])
+                                        clock_out_times = punches["out"] + ([existing_clock_out] if existing_clock_out else [])
+                                        merged_clock_in = min(clock_in_times).strftime("%I:%M %p") if clock_in_times else existing[1]
+                                        merged_clock_out = max(clock_out_times).strftime("%I:%M %p") if clock_out_times else existing[2]
+                                        notes = existing[4] or ""
+                                        if "Biometric CSV import" not in notes:
+                                            notes = f"{notes}; Biometric CSV import".strip("; ")
+                                        conn.execute(
+                                            """UPDATE attendance
+                                               SET clock_in=?, clock_out=?, status=?, notes=?
+                                               WHERE emp_id=? AND att_date=?""",
+                                            (
+                                                merged_clock_in,
+                                                merged_clock_out,
+                                                "Present" if existing[3] in ("", "Absent", None) else existing[3],
+                                                notes,
+                                                emp_id,
+                                                att_date,
+                                            ),
+                                        )
+                                    else:
+                                        conn.execute(
+                                            """INSERT INTO attendance
+                                               (emp_id, att_date, clock_in, clock_out, status, notes)
+                                               VALUES (?, ?, ?, ?, 'Present', 'Biometric CSV import')""",
+                                            (emp_id, att_date, clock_in, clock_out),
+                                        )
+                                conn.commit()
+                            except (sqlite3.Error, psycopg.Error) as exc:
+                                conn.rollback()
+                                st.error(f"Attendance import failed; no records were saved: {exc}")
+                            else:
+                                st.success(
+                                    f"Imported {len(parsed_events)} punch(es) for "
+                                    f"{len(grouped_punches)} staff-day record(s)."
+                                )
+
+    with tab4:
         st.subheader("📊 Attendance Summary by Employee")
-        att_all = pd.read_sql("SELECT a.emp_id, e.name, e.department, a.status, COUNT(*) as count FROM attendance a JOIN employees e ON a.emp_id=e.emp_id GROUP BY a.emp_id, a.status", conn)
+        att_all = read_sql(
+            """SELECT a.emp_id, e.name, e.department, a.status, COUNT(*) as count
+               FROM attendance a JOIN employees e ON a.emp_id=e.emp_id
+               GROUP BY a.emp_id, e.name, e.department, a.status""",
+            conn,
+        )
         if not att_all.empty:
             pivot = att_all.pivot_table(index=["emp_id","name","department"], columns="status", values="count", fill_value=0).reset_index()
             st.dataframe(pivot, use_container_width=True, hide_index=True)
         else:
             st.info("No attendance data yet.")
+
+elif menu == "⚖️ Disciplinary Panel":
+    new_referrals, invalid_late_dates = sync_late_attendance_referrals()
+    st.title("⚖️ Disciplinary Panel")
+    st.write("Employees with at least three distinct days marked Late in a Monday–Sunday week are referred here for review.")
+    if new_referrals:
+        st.success(f"{new_referrals} new referral(s) created.")
+    if invalid_late_dates:
+        st.warning(f"{invalid_late_dates} Late attendance record(s) had an invalid date and were not counted.")
+
+    referrals = read_sql(
+        """SELECT r.id, r.emp_id, e.name, e.department, r.week_start, r.week_end,
+                  r.late_count, r.status, r.created_at, r.reviewed_by, r.panel_notes
+           FROM disciplinary_referrals r
+           JOIN employees e ON e.emp_id = r.emp_id
+           ORDER BY CASE WHEN r.status = 'Closed' THEN 1 ELSE 0 END,
+                    r.week_start DESC, e.name""",
+        conn,
+    )
+    if referrals.empty:
+        st.info("There are no disciplinary referrals yet.")
+    else:
+        st.metric("Open referrals", len(referrals[referrals["status"] != "Closed"]))
+        st.dataframe(
+            referrals[["name", "department", "week_start", "week_end", "late_count", "status", "created_at", "reviewed_by", "panel_notes"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+        referral_ids = referrals["id"].tolist()
+        selected_id = st.selectbox(
+            "Select a referral to update",
+            referral_ids,
+            format_func=lambda referral_id: (
+                f"{referrals.loc[referrals['id'] == referral_id, 'name'].iloc[0]} — "
+                f"week of {referrals.loc[referrals['id'] == referral_id, 'week_start'].iloc[0]}"
+            ),
+        )
+        selected_referral = referrals[referrals["id"] == selected_id].iloc[0]
+        with st.form("disciplinary_referral_form"):
+            status_options = ["Pending", "Under Review", "Closed"]
+            status_index = status_options.index(selected_referral["status"]) if selected_referral["status"] in status_options else 0
+            referral_status = st.selectbox("Panel status", status_options, index=status_index)
+            panel_notes = st.text_area("Panel notes", value=selected_referral["panel_notes"] or "")
+            if st.form_submit_button("Save Panel Update", type="primary"):
+                conn.execute(
+                    """UPDATE disciplinary_referrals
+                       SET status=?, reviewed_by=?, panel_notes=?
+                       WHERE id=?""",
+                    (
+                        referral_status,
+                        st.session_state.current_user,
+                        panel_notes,
+                        int(selected_id),
+                    ),
+                )
+                conn.commit()
+                st.success("Referral updated.")
+                st.rerun()
 
 # ====================== KPI DASHBOARD ======================
 elif menu == "📈 KPI Dashboard":
@@ -887,7 +1312,7 @@ elif menu == "📈 KPI Dashboard":
     tab1, tab2, tab3 = st.tabs(["📊 Overview", "➕ Add/Edit KPI", "👤 Individual KPI"])
 
     with tab1:
-        kpi_df = pd.read_sql("SELECT k.*, e.name, e.department FROM kpi k JOIN employees e ON k.emp_id=e.emp_id ORDER BY k.overall_score DESC", conn)
+        kpi_df = read_sql("SELECT k.*, e.name, e.department FROM kpi k JOIN employees e ON k.emp_id=e.emp_id ORDER BY k.overall_score DESC", conn)
         if kpi_df.empty:
             st.info("No KPI records yet. Add KPI scores in the 'Add/Edit KPI' tab.")
         else:
@@ -908,7 +1333,7 @@ elif menu == "📈 KPI Dashboard":
         emp_id_sel, emp_row = employee_selector("Select Employee", key="kpi_add_edit_select_employee")
         if emp_row is not None:
             kpi_month = st.text_input("Month", datetime.now().strftime("%B %Y"))
-            existing_kpi = pd.read_sql(f"SELECT * FROM kpi WHERE emp_id='{emp_id_sel}' AND month='{kpi_month}'", conn)
+            existing_kpi = read_sql("SELECT * FROM kpi WHERE emp_id=? AND month=?", conn, (emp_id_sel, kpi_month))
             ex = existing_kpi.iloc[0] if not existing_kpi.empty else None
             c1, c2, c3 = st.columns(3)
             with c1:
@@ -939,7 +1364,7 @@ elif menu == "📈 KPI Dashboard":
         st.subheader("👤 Individual Employee KPI Tracker")
         emp_id_sel, emp_row = employee_selector("Select Employee", key="kpi_individual_select_employee")
         if emp_row is not None:
-            emp_kpi = pd.read_sql(f"SELECT * FROM kpi WHERE emp_id='{emp_id_sel}' ORDER BY id DESC", conn)
+            emp_kpi = read_sql("SELECT * FROM kpi WHERE emp_id=? ORDER BY id DESC", conn, (emp_id_sel,))
             if emp_kpi.empty:
                 st.info("No KPI records for this employee yet.")
             else:
@@ -958,7 +1383,7 @@ elif menu == "🎓 Training":
     tab1, tab2 = st.tabs(["📋 Training Records", "➕ Add Training"])
 
     with tab1:
-        train_df = pd.read_sql("SELECT t.*, e.name, e.department FROM training t JOIN employees e ON t.emp_id=e.emp_id ORDER BY t.id DESC", conn)
+        train_df = read_sql("SELECT t.*, e.name, e.department FROM training t JOIN employees e ON t.emp_id=e.emp_id ORDER BY t.id DESC", conn)
         if train_df.empty:
             st.info("No training records yet.")
         else:
@@ -1005,7 +1430,7 @@ elif menu == "📢 Recruitment":
     tab1, tab2 = st.tabs(["📋 Job Postings", "➕ Add Job Posting"])
 
     with tab1:
-        rec_df = pd.read_sql("SELECT * FROM recruitment ORDER BY id DESC", conn)
+        rec_df = read_sql("SELECT * FROM recruitment ORDER BY id DESC", conn)
         if rec_df.empty:
             st.info("No job postings yet.")
         else:
@@ -1053,7 +1478,7 @@ elif menu == "📣 Announcements":
     tab1, tab2 = st.tabs(["📋 View Announcements", "➕ Post Announcement"])
 
     with tab1:
-        ann_df = pd.read_sql("SELECT * FROM announcements ORDER BY id DESC", conn)
+        ann_df = read_sql("SELECT * FROM announcements ORDER BY id DESC", conn)
         if ann_df.empty:
             st.info("No announcements yet.")
         else:
@@ -1091,9 +1516,9 @@ elif menu == "📋 Reports":
     st.title("📋 HR Reports & Analytics")
     emp_df = get_employees()
     dept_df = get_departments()
-    pay_df = pd.read_sql("SELECT * FROM payroll", conn)
-    leave_df = pd.read_sql("SELECT * FROM leaves", conn)
-    kpi_df = pd.read_sql("SELECT * FROM kpi", conn)
+    pay_df = read_sql("SELECT * FROM payroll", conn)
+    leave_df = read_sql("SELECT * FROM leaves", conn)
+    kpi_df = read_sql("SELECT * FROM kpi", conn)
     tab1, tab2, tab3, tab4 = st.tabs(["📊 Overview", "👥 Staff Report", "💰 Payroll Report", "📈 KPI Report"])
 
     with tab1:
@@ -1127,7 +1552,7 @@ elif menu == "📋 Reports":
         if pay_df.empty:
             st.info("No payroll records.")
         else:
-            pay_full = pd.read_sql("SELECT p.*, e.name, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id", conn)
+            pay_full = read_sql("SELECT p.*, e.name, e.department FROM payroll p JOIN employees e ON p.emp_id=e.emp_id", conn)
             st.dataframe(pay_full, use_container_width=True, hide_index=True)
             csv = pay_full.to_csv(index=False).encode()
             st.download_button("📥 Download Payroll Report", csv, "payroll_report.csv", "text/csv")
@@ -1137,7 +1562,7 @@ elif menu == "📋 Reports":
         if kpi_df.empty:
             st.info("No KPI records.")
         else:
-            kpi_full = pd.read_sql("SELECT k.*, e.name, e.department FROM kpi k JOIN employees e ON k.emp_id=e.emp_id ORDER BY k.overall_score DESC", conn)
+            kpi_full = read_sql("SELECT k.*, e.name, e.department FROM kpi k JOIN employees e ON k.emp_id=e.emp_id ORDER BY k.overall_score DESC", conn)
             st.dataframe(kpi_full, use_container_width=True, hide_index=True)
             csv = kpi_full.to_csv(index=False).encode()
             st.download_button("📥 Download KPI Report", csv, "kpi_report.csv", "text/csv")
